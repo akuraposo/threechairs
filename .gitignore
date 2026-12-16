@@ -1,0 +1,14 @@
+node_modules/
+.next/
+.env*
+!.env.example
+coverage/
+test-results/
+playwright-report/
+*.tsbuildinfo
+.DS_Store
+next-env.d.ts
+centaur_api_key.txt
+.open-next/
+.wrangler/
+*.log

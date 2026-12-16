@@ -1,0 +1,580 @@
+import 'server-only'
+import {
+  cached,
+  createCentaurClient,
+  type Asset,
+  type AssetClass,
+  type CentaurClient,
+  type FeedItem,
+  type OpenPosition,
+  type PerformanceWindow,
+  type TraderRanking,
+  type TraderStats,
+} from './centaur'
+import { primeConfigFromFile, readConfig } from './server/config'
+import { actionRate, mean, type ActionRate } from './metrics'
+import { sourceText } from './source-text'
+
+export type ChairCode = 'crypto' | 'equities' | 'macro'
+
+export type Chair = {
+  code: ChairCode
+  index: string
+  label: string
+  short: string
+  classes: AssetClass[]
+  blurb: string
+}
+
+export const CHAIRS: Chair[] = [
+  {
+    code: 'crypto',
+    index: '01',
+    label: 'Crypto',
+    short: 'CRYPTO',
+    classes: ['crypto'],
+    blurb: 'Digital assets. The loudest chair, so every seat is filtered hardest here.',
+  },
+  {
+    code: 'equities',
+    index: '02',
+    label: 'Equities & Indices',
+    short: 'EQUITY/IDX',
+    classes: ['stocks', 'indices'],
+    blurb: 'Single names and index products, where macro traders actually get graded.',
+  },
+  {
+    code: 'macro',
+    index: '03',
+    label: 'Commodities & FX',
+    short: 'CMDTS/FX',
+    classes: ['commodities', 'fx'],
+    blurb: 'Gold, crude and currency pairs. Practically nobody drafts a seat here.',
+  },
+]
+
+const TTL = { classes: 30 * 60_000, candidates: 10 * 60_000, desk: 60_000 }
+
+export type WindowSet = Partial<Record<PerformanceWindow, number | null>>
+
+export type Candidate = {
+  traderId: number
+  name: string
+  handle: string | null
+  avatarUrl: string | null
+  profileUrl: string | null
+  platform: 'X' | 'TELEGRAM'
+  audienceCount: number | null
+  tags: string[]
+  winRate: WindowSet
+  medianReturn: WindowSet
+  avgReturn: WindowSet
+  sharpe: WindowSet
+  positions: number
+  coverage: number | null
+  specialization: number
+  rankInClass: number
+  sampleAssets: { symbol: string; share: number }[]
+}
+
+export type ChairView = {
+  chair: Chair
+  seat: Candidate
+  candidates: Candidate[]
+}
+
+export type BookRow = {
+  position: OpenPosition
+  symbol: string
+  assetName: string
+  chairCode: ChairCode
+  traderName: string
+  traderId: number
+  avatarUrl: string | null
+}
+
+export type RadarRow = {
+  id: number
+  traderId: number
+  traderName: string
+  handle: string | null
+  direction: 'long' | 'short'
+  symbol: string
+  assetName: string
+  writtenAt: string
+  text: string
+  sourceUrl: string | null
+  platform: 'X' | 'TELEGRAM'
+  inPosition: boolean
+  chairCode: ChairCode | null
+}
+
+export type DeskView = {
+  path: string
+  ids: number[]
+  chairs: ChairView[]
+  composite: {
+    winRate: WindowSet
+    medianReturn: WindowSet
+    avgReturn: WindowSet
+    sharpe: WindowSet
+    positions: number
+    coverage: number | null
+  }
+  actionRate: { desk: ActionRate; byTrader: Record<number, ActionRate> }
+  book: BookRow[]
+  radar: RadarRow[]
+  reach: number
+  serverTime: string
+  mode: 'live' | 'sample'
+}
+
+export class DeskError extends Error {
+  status: number
+  code: string
+  constructor(status: number, code: string, message: string) {
+    super(message)
+    this.status = status
+    this.code = code
+  }
+}
+
+function client(): CentaurClient {
+  primeConfigFromFile()
+  const { mode, apiKey } = readConfig()
+  if (mode !== 'live' || !apiKey)
+    throw new DeskError(
+      503,
+      'NO_KEY',
+      'Centaur API key missing. Set CENTAUR_API_KEY (or centaur_api_key.txt) to load live data.',
+    )
+  return createCentaurClient({ apiKey })
+}
+
+function isLive() {
+  primeConfigFromFile()
+  return readConfig().mode === 'live'
+}
+
+type ChairAssets = { ids: number[]; symbols: Map<number, string> }
+
+/** The universe is what traders actually hold right now, not the A-Z of the asset catalogue:
+ *  a class list that starts at the top of the alphabet misses BTC and ETH completely. */
+async function universe(api: CentaurClient): Promise<Asset[]> {
+  return cached('universe:v2', TTL.classes, async () => {
+    const [open, recent] = await Promise.all([
+      api.openPositions([], 200),
+      api.positionsAny(200, isoDaysAgo(30), isoNow()),
+    ])
+    const ids = [
+      ...new Set([
+        ...open.results.map((row) => row.assetId),
+        ...recent.results.map((row) => row.assetId),
+      ]),
+    ].slice(0, 400)
+    const pages = await Promise.all([
+      api.assetsByIds(ids.slice(0, 200)),
+      ids.length > 200 ? api.assetsByIds(ids.slice(200, 400)) : Promise.resolve({ results: [] }),
+    ])
+    return pages.flatMap((page) => page.results)
+  })
+}
+
+/** Assets of a chair with their symbols. Thin classes (FX, commodities) are topped up from the
+ *  catalogue so a chair never ends up empty just because nobody is holding crude this week. */
+async function classAssets(api: CentaurClient, chair: Chair): Promise<ChairAssets> {
+  return cached('chairassets:' + chair.code, TTL.classes, async () => {
+    const symbols = new Map<number, string>()
+    const uni = await universe(api)
+    for (const asset of uni)
+      if (chair.classes.includes(asset.resolvedAssetClass as AssetClass))
+        symbols.set(asset.id, asset.symbol)
+
+    if (symbols.size < 12) {
+      const lists = await Promise.all(
+        chair.classes.map((assetClass) =>
+          cached('assets:' + assetClass, TTL.classes, () => api.assetsByClass(assetClass, 100)),
+        ),
+      )
+      for (const page of lists)
+        for (const asset of page.results) if (!symbols.has(asset.id)) symbols.set(asset.id, asset.symbol)
+    }
+    return { ids: [...symbols.keys()].slice(0, 200), symbols }
+  })
+}
+
+function windowSet(
+  stats: TraderStats | undefined,
+  field:
+    | 'winRatePercentage'
+    | 'medianReturnPercentage'
+    | 'averageReturnPercentage'
+    | 'sharpeRatio',
+): WindowSet {
+  const out: WindowSet = { '1D': null, '7D': null, '30D': null }
+  const windows = stats?.summary.timeBasedPerformances
+  if (!windows) return out
+  for (const window of ['1D', '7D', '30D'] as PerformanceWindow[]) {
+    const row = windows[window]
+    out[window] = row ? (row[field] ?? null) : null
+  }
+  return out
+}
+
+/** Share of a trader's reported positions that sit inside a chair's asset classes, 0..1. */
+function specialization(stats: TraderStats | undefined, chairAssetIds: Set<number>): number {
+  const focus = stats?.summary.assetFocus ?? []
+  const share = focus
+    .filter((row) => chairAssetIds.has(row.assetId))
+    .reduce((sum, row) => sum + row.sharePercentage, 0)
+  return Math.min(1, share / 100)
+}
+
+function toCandidate(
+  ranking: TraderRanking,
+  stats: TraderStats | undefined,
+  chairAssetIds: Set<number>,
+  symbolById: Map<number, string>,
+): Candidate {
+  const focus = (stats?.summary.assetFocus ?? []).slice(0, 3)
+  return {
+    traderId: ranking.traderId,
+    name: stats?.source?.displayName ?? 'Trader #' + ranking.traderId,
+    handle: stats?.source?.handle ?? null,
+    avatarUrl: stats?.source?.avatarUrl ?? null,
+    profileUrl: stats?.source?.profileUrl ?? null,
+    platform: stats?.source?.platform ?? 'X',
+    audienceCount: stats?.source?.audienceCount ?? null,
+    tags: stats?.tags ?? [],
+    winRate: windowSet(stats, 'winRatePercentage'),
+    medianReturn: windowSet(stats, 'medianReturnPercentage'),
+    avgReturn: windowSet(stats, 'averageReturnPercentage'),
+    sharpe: windowSet(stats, 'sharpeRatio'),
+    positions: ranking.timeBasedPerformance?.positionsCount ?? ranking.positionCount,
+    coverage: ranking.timeBasedPerformance?.coverage?.ratio ?? null,
+    specialization: specialization(stats, chairAssetIds),
+    rankInClass: ranking.rank,
+    sampleAssets: focus
+      .map((row) => ({
+        symbol: symbolById.get(row.assetId) ?? '#' + row.assetId,
+        share: row.sharePercentage,
+      }))
+      .filter((row) => Boolean(row.symbol)),
+  }
+}
+
+/** Candidates for one chair: rank by Centaur's 30D win rate inside that chair's asset classes,
+ *  then keep the traders whose own book is actually concentrated in those classes.
+ *  Cascade (documented in the README): minPositions 3 -> 1, win_rate -> average_return. */
+export async function chairCandidates(chair: Chair): Promise<Candidate[]> {
+  if (!isLive()) return sampleCandidates(chair)
+  const api = client()
+  const { ids, symbols } = await classAssets(api, chair)
+  if (!ids.length) return []
+
+  const cacheId = 'cand:' + chair.code + ':' + ids.length
+  return cached(cacheId, TTL.candidates, async () => {
+    let rankings: TraderRanking[] = []
+    for (const attempt of [
+      { metric: 'win_rate' as const, minPositions: 3 },
+      { metric: 'win_rate' as const, minPositions: 1 },
+      { metric: 'average_return' as const, minPositions: 1 },
+    ]) {
+      const page = await api.rankings({
+        assetIds: ids,
+        metric: attempt.metric,
+        window: '30D',
+        minPositions: attempt.minPositions,
+        limit: 40,
+      })
+      rankings = page.results
+      if (rankings.length >= 6) break
+    }
+    if (!rankings.length) return []
+
+    const rankedIds = rankings.slice(0, 40).map((row) => row.traderId)
+    const stats = await api.traderStats(rankedIds)
+    const statsById = new Map(stats.map((row) => [row.traderId, row]))
+
+    const chairSet = new Set(ids)
+    const candidates = rankings
+      .slice(0, 40)
+      .map((ranking) => toCandidate(ranking, statsById.get(ranking.traderId), chairSet, symbols))
+
+    // A chair seat should be a specialist, not a generalist who traded one gold post.
+    const specialists = candidates.filter((candidate) => candidate.specialization >= 0.2)
+    const pool = specialists.length >= 4 ? specialists : candidates
+    return pool
+      .sort((a, b) => {
+        const aWin = a.winRate['30D'] ?? -1
+        const bWin = b.winRate['30D'] ?? -1
+        if (bWin !== aWin) return bWin - aWin
+        if (b.specialization !== a.specialization) return b.specialization - a.specialization
+        return b.positions - a.positions
+      })
+      .slice(0, 24)
+  })
+}
+
+export function chairForAssetClass(assetClass: string): ChairCode | null {
+  if (assetClass === 'crypto') return 'crypto'
+  if (assetClass === 'stocks' || assetClass === 'indices' || assetClass === 'equities') return 'equities'
+  if (assetClass === 'commodities' || assetClass === 'fx') return 'macro'
+  return null
+}
+
+function compositeOf(seats: Candidate[]) {
+  const perWindow = (pick: (seat: Candidate) => WindowSet) => {
+    const out: WindowSet = { '1D': null, '7D': null, '30D': null }
+    for (const window of ['1D', '7D', '30D'] as PerformanceWindow[])
+      out[window] = mean(seats.map((seat) => pick(seat)[window]))
+    return out
+  }
+  return {
+    winRate: perWindow((seat) => seat.winRate),
+    medianReturn: perWindow((seat) => seat.medianReturn),
+    avgReturn: perWindow((seat) => seat.avgReturn),
+    sharpe: perWindow((seat) => seat.sharpe),
+    positions: seats.reduce((sum, seat) => sum + seat.positions, 0),
+    coverage: mean(seats.map((seat) => seat.coverage)),
+  }
+}
+
+/** The default desk: the strongest specialist Centaur ranks first in each chair. */
+export async function houseDeskIds(): Promise<number[]> {
+  const lists = await Promise.all(
+    CHAIRS.map((chair) =>
+      chairCandidates(chair).catch((error: unknown) => {
+        console.error('[houseDesk] chair ' + chair.code + ' failed', error)
+        return [] as Candidate[]
+      }),
+    ),
+  )
+  return lists.map((list) => list[0]?.traderId ?? 0)
+}
+
+export async function buildDesk(ids: number[]): Promise<DeskView> {
+  if (!isLive()) return sampleDesk(ids)
+  if (ids.length !== 3 || new Set(ids).size !== 3)
+    throw new DeskError(400, 'INVALID_DESK', 'A desk needs three distinct traders.')
+
+  const api = client()
+  const [stats, open, views30, positions30, feed] = await Promise.all([
+    api.traderStats(ids),
+    api.openPositions(ids),
+    api.views(ids, isoDaysAgo(30), isoNow()),
+    api.positions(ids, isoDaysAgo(30), isoNow()),
+    api.feed({ traderIds: ids, kinds: 'view', startTime: isoDaysAgo(7), endTime: isoNow(), limit: 60 }),
+  ])
+
+  const assetIds = new Set<number>()
+  for (const row of open.results) assetIds.add(row.assetId)
+  for (const item of feed.results) for (const view of item.views ?? []) assetIds.add(view.assetId)
+  for (const row of stats) for (const focus of row.summary.assetFocus ?? []) assetIds.add(focus.assetId)
+  const assets = await api.assetsByIds([...assetIds].slice(0, 200))
+  const assetById = new Map<number, Asset>(assets.results.map((asset) => [asset.id, asset]))
+  const statsById = new Map(stats.map((row) => [row.traderId, row]))
+
+  const candidatesByChair = await Promise.all(
+    CHAIRS.map((chair) =>
+      chairCandidates(chair).catch((error: unknown) => {
+        console.error('[desk] chair ' + chair.code + ' failed', error)
+        return [] as Candidate[]
+      }),
+    ),
+  )
+
+  const seatFor = (traderId: number, index: number): ChairView => {
+    const chair = CHAIRS[index]
+    const list = candidatesByChair[index]
+    const found = list.find((candidate) => candidate.traderId === traderId)
+    const statsRow = statsById.get(traderId)
+    const seat: Candidate =
+      found ??
+      ({
+        traderId,
+        name: statsRow?.source?.displayName ?? 'Trader #' + traderId,
+        handle: statsRow?.source?.handle ?? null,
+        avatarUrl: statsRow?.source?.avatarUrl ?? null,
+        profileUrl: statsRow?.source?.profileUrl ?? null,
+        platform: statsRow?.source?.platform ?? 'X',
+        audienceCount: statsRow?.source?.audienceCount ?? null,
+        tags: statsRow?.tags ?? [],
+        winRate: windowSet(statsRow, 'winRatePercentage'),
+        medianReturn: windowSet(statsRow, 'medianReturnPercentage'),
+        avgReturn: windowSet(statsRow, 'averageReturnPercentage'),
+        sharpe: windowSet(statsRow, 'sharpeRatio'),
+        positions: statsRow?.summary.timeBasedPerformances['30D']?.positionsCount ?? 0,
+        coverage: statsRow?.summary.timeBasedPerformances['30D']?.coverage?.ratio ?? null,
+        specialization: 0,
+        rankInClass: 0,
+        sampleAssets: (statsRow?.summary.assetFocus ?? []).slice(0, 3).map((row) => ({
+          symbol: assetById.get(row.assetId)?.symbol ?? '#' + row.assetId,
+          share: row.sharePercentage,
+        })),
+      } satisfies Candidate)
+    // Resolve the seat's top assets with the full desk asset map (covers cross-class focus too).
+    const focusRows = (statsRow?.summary.assetFocus ?? [])
+      .slice(0, 3)
+      .map((row) => ({
+        symbol: assetById.get(row.assetId)?.symbol ?? '',
+        share: row.sharePercentage,
+      }))
+      .filter((row) => row.symbol)
+    if (focusRows.length) seat.sampleAssets = focusRows
+    if (!found) seat.rankInClass = 0
+
+    return {
+      chair,
+      seat,
+      // The drawer always shows the current seat plus the strongest alternatives.
+      candidates: [seat, ...list.filter((candidate) => candidate.traderId !== traderId)].slice(0, 12),
+    }
+  }
+
+  const chairs = ids.map((traderId, index) => seatFor(traderId, index))
+  const seats = chairs.map((row) => row.seat)
+
+  const byTrader: Record<number, ActionRate> = {}
+  for (const traderId of ids)
+    byTrader[traderId] = actionRate(
+      views30.results.filter((view) => view.traderId === traderId),
+      positions30.results.filter((position) => position.traderId === traderId),
+    )
+  const deskAction = actionRate(views30.results, positions30.results)
+
+  const openIds = new Set(open.results.map((row) => row.traderId + ':' + row.assetId + ':' + row.direction))
+  const chairOfTrader = new Map<number, ChairCode>(ids.map((id, index) => [id, CHAIRS[index].code]))
+
+  const book: BookRow[] = open.results
+    .map((position) => {
+      const asset = assetById.get(position.assetId)
+      const seat = seats.find((candidate) => candidate.traderId === position.traderId)
+      return {
+        position,
+        symbol: asset?.symbol ?? '#' + position.assetId,
+        assetName: asset?.name ?? 'Unknown asset',
+        chairCode: chairOfTrader.get(position.traderId) ?? 'crypto',
+        traderName: seat?.name ?? 'Trader #' + position.traderId,
+        traderId: position.traderId,
+        avatarUrl: seat?.avatarUrl ?? null,
+      }
+    })
+    .sort((a, b) => Date.parse(b.position.openAt) - Date.parse(a.position.openAt))
+
+  const radar: RadarRow[] = []
+  for (const item of feed.results as FeedItem[]) {
+    for (const view of item.views ?? []) {
+      const seat = seats.find((candidate) => candidate.traderId === view.traderId)
+      radar.push({
+        id: view.id,
+        traderId: view.traderId,
+        traderName: seat?.name ?? item.trader?.name ?? 'Trader #' + view.traderId,
+        handle: seat?.handle ?? null,
+        direction: view.direction,
+        symbol: view.asset?.symbol ?? '#' + view.assetId,
+        assetName: view.asset?.name ?? '',
+        writtenAt: item.writtenAt,
+        text: cleanText(item.source?.text),
+        sourceUrl: item.source?.url ?? null,
+        platform: item.source?.platform ?? 'X',
+        inPosition: openIds.has(view.traderId + ':' + view.assetId + ':' + view.direction),
+        chairCode: chairOfTrader.get(view.traderId) ?? null,
+      })
+    }
+  }
+  radar.sort((a, b) => Date.parse(b.writtenAt) - Date.parse(a.writtenAt))
+
+  // Round-robin the radar so one chatty seat cannot own the whole panel.
+  const perTrader = new Map<number, number>()
+  const balanced = radar.filter((row) => {
+    const used = perTrader.get(row.traderId) ?? 0
+    if (used >= 4) return false
+    perTrader.set(row.traderId, used + 1)
+    return true
+  })
+
+  return {
+    path: ids.join('--'),
+    ids,
+    chairs,
+    composite: compositeOf(seats),
+    actionRate: { desk: deskAction, byTrader },
+    book,
+    radar: balanced.slice(0, 10),
+    reach: seats.reduce((sum, seat) => sum + (seat.audienceCount ?? 0), 0),
+    serverTime: open.meta.serverTime || views30.meta.serverTime || isoNow(),
+    mode: 'live',
+  }
+}
+
+function cleanText(text: string | null | undefined): string {
+  return sourceText(typeof text === 'string' ? text : '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export function isoNow(): string {
+  return new Date().toISOString()
+}
+
+export function isoDaysAgo(days: number): string {
+  return new Date(Date.now() - days * 86_400_000).toISOString()
+}
+
+// ---------------------------------------------------------------- sample mode
+// Used only when no API key is configured, so the UI can be reviewed offline.
+// Shapes match live responses exactly; the content is obviously fictional.
+
+function sampleCandidates(chair: Chair): Candidate[] {
+  const base = {
+    avatarUrl: null,
+    profileUrl: null,
+    platform: 'X' as const,
+    audienceCount: 120000,
+    tags: [] as string[],
+    winRate: { '1D': 50, '7D': 55, '30D': 60 },
+    medianReturn: { '1D': 0.4, '7D': 1.2, '30D': 3.4 },
+    avgReturn: { '1D': 0.5, '7D': 1.4, '30D': 4.1 },
+    sharpe: { '1D': 0.2, '7D': 0.6, '30D': 1.1 },
+    positions: 12,
+    coverage: 0.8,
+    sampleAssets: [] as { symbol: string; share: number }[],
+  }
+  const labels = ['specialist', 'generalist', 'commentator']
+  return labels.map((label, index) => ({
+    ...base,
+    traderId: 900000 + CHAIRS.indexOf(chair) * 10 + index,
+    name: chair.label + ' sample ' + label,
+    handle: null,
+    specialization: 0.9 - index * 0.3,
+    rankInClass: index + 1,
+  }))
+}
+
+export function sampleDesk(ids: number[]): DeskView {
+  const chairs = ids.map((traderId, index) => {
+    const chair = CHAIRS[index]
+    const list = sampleCandidates(chair)
+    const seat = { ...list[0], traderId }
+    return { chair, seat, candidates: list }
+  })
+  const seats = chairs.map((row) => row.seat)
+  return {
+    path: ids.join('--'),
+    ids,
+    chairs,
+    composite: compositeOf(seats),
+    actionRate: {
+      desk: { rate: 62.5, backed: 5, unbacked: 3, positions: 8 },
+      byTrader: Object.fromEntries(
+        ids.map((id) => [id, { rate: 60, backed: 2, unbacked: 1, positions: 3 }]),
+      ),
+    },
+    book: [],
+    radar: [],
+    reach: seats.reduce((sum, seat) => sum + (seat.audienceCount ?? 0), 0),
+    serverTime: isoNow(),
+    mode: 'sample',
+  }
+}
