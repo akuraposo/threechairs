@@ -206,7 +206,7 @@ export async function GET(request: Request) {
           </div>
         </div>
       ),
-      { width: W, height: H },
+      { width: W, height: H, headers: { 'cache-control': 'public, max-age=300, s-maxage=900, stale-while-revalidate=86400' } },
     )
   } catch {
     return new ImageResponse(
@@ -230,7 +230,7 @@ export async function GET(request: Request) {
           </div>
         </div>
       ),
-      { width: W, height: H },
+      { width: W, height: H, headers: { 'cache-control': 'public, max-age=60' } },
     )
   }
 }

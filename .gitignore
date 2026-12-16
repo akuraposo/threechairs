@@ -9,6 +9,7 @@ playwright-report/
 .DS_Store
 next-env.d.ts
 centaur_api_key.txt
+.dev.vars
 .open-next/
 .wrangler/
 *.log

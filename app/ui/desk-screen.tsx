@@ -1,6 +1,7 @@
 import Link from 'next/link'
 import type { Candidate, ChairView, DeskView } from '../../lib/desk'
 import { clampText, compact, formatPct, formatPrice, relativeAge } from '../../lib/metrics'
+import { Avatar } from './avatar'
 import { CopyButton } from './copy-button'
 
 function pctClass(value: number | null | undefined) {
@@ -8,21 +9,6 @@ function pctClass(value: number | null | undefined) {
   return value > 0 ? 'pos' : value < 0 ? 'neg' : ''
 }
 
-function Avatar({ url, name, size = 40 }: { url: string | null; name: string; size?: number }) {
-  const style = { width: size, height: size, fontSize: Math.round(size / 3) }
-  if (!url)
-    return (
-      <div className="avatar" style={style} aria-hidden>
-        {name
-          .split(/\s+/)
-          .slice(0, 2)
-          .map((part) => part[0]?.toUpperCase() ?? '')
-          .join('')}
-      </div>
-    )
-  // eslint-disable-next-line @next/next/no-img-element
-  return <img className="avatar" style={style} src={url} alt="" loading="lazy" />
-}
 
 function swapHref(ids: number[], chairIndex: number, nextTraderId: number, current: string) {
   const next = [...ids]
@@ -56,11 +42,16 @@ function SeatCard({
       <div className="seat-trader">
         <Avatar url={seat.avatarUrl} name={seat.name} />
         <div style={{ minWidth: 0 }}>
-          <div className="name">{seat.name}</div>
+          <h3 className="name">{seat.name}</h3>
           <div className="handle">
             {seat.handle ? '@' + seat.handle : seat.platform === 'TELEGRAM' ? 'telegram' : 'x'}
             {seat.audienceCount ? ' · ' + compact(seat.audienceCount) + ' reach' : ''}
           </div>
+          {!seat.rated && (
+            <div className="handle" style={{ color: 'var(--ink-faint)' }}>
+              unrated · Centaur has no scored record for this id
+            </div>
+          )}
         </div>
       </div>
 
@@ -131,7 +122,15 @@ function SeatCard({
 function Scorecard({ desk }: { desk: DeskView }) {
   return (
     <aside className="scorecard" aria-label="Desk composite scorecard">
-      <h2>Desk composite · equal weight</h2>
+      <h2>
+        Desk composite · equal weight
+        {desk.chairs.some((row) => !row.seat.rated) && (
+          <span style={{ color: 'var(--ink-faint)', fontWeight: 400 }}>
+            {' '}
+            · {desk.chairs.filter((row) => row.seat.rated).length}/3 rated
+          </span>
+        )}
+      </h2>
       <div className="score-grid">
         {(['1D', '7D', '30D'] as const).map((window) => (
           <div className="score-cell" key={window}>

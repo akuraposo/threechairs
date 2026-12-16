@@ -74,6 +74,9 @@ export type Candidate = {
   coverage: number | null
   specialization: number
   rankInClass: number
+  /** False when Centaur has no scored record for this trader id at all. Unrated seats are
+   *  shown as unrated and kept out of the desk composite instead of polluting it with zeros. */
+  rated: boolean
   sampleAssets: { symbol: string; share: number }[]
 }
 
@@ -239,7 +242,7 @@ function toCandidate(
   const focus = (stats?.summary.assetFocus ?? []).slice(0, 3)
   return {
     traderId: ranking.traderId,
-    name: stats?.source?.displayName ?? 'Trader #' + ranking.traderId,
+    name: stats?.source?.displayName ?? 'Unrated #' + ranking.traderId,
     handle: stats?.source?.handle ?? null,
     avatarUrl: stats?.source?.avatarUrl ?? null,
     profileUrl: stats?.source?.profileUrl ?? null,
@@ -254,6 +257,7 @@ function toCandidate(
     coverage: ranking.timeBasedPerformance?.coverage?.ratio ?? null,
     specialization: specialization(stats, chairAssetIds),
     rankInClass: ranking.rank,
+    rated: Boolean(stats),
     sampleAssets: focus
       .map((row) => ({
         symbol: symbolById.get(row.assetId) ?? '#' + row.assetId,
@@ -324,10 +328,11 @@ export function chairForAssetClass(assetClass: string): ChairCode | null {
 }
 
 function compositeOf(seats: Candidate[]) {
+  const rated = seats.filter((seat) => seat.rated)
   const perWindow = (pick: (seat: Candidate) => WindowSet) => {
     const out: WindowSet = { '1D': null, '7D': null, '30D': null }
     for (const window of ['1D', '7D', '30D'] as PerformanceWindow[])
-      out[window] = mean(seats.map((seat) => pick(seat)[window]))
+      out[window] = mean(rated.map((seat) => pick(seat)[window]))
     return out
   }
   return {
@@ -335,8 +340,8 @@ function compositeOf(seats: Candidate[]) {
     medianReturn: perWindow((seat) => seat.medianReturn),
     avgReturn: perWindow((seat) => seat.avgReturn),
     sharpe: perWindow((seat) => seat.sharpe),
-    positions: seats.reduce((sum, seat) => sum + seat.positions, 0),
-    coverage: mean(seats.map((seat) => seat.coverage)),
+    positions: rated.reduce((sum, seat) => sum + seat.positions, 0),
+    coverage: mean(rated.map((seat) => seat.coverage)),
   }
 }
 
@@ -374,6 +379,12 @@ export async function buildDesk(ids: number[]): Promise<DeskView> {
   const assets = await api.assetsByIds([...assetIds].slice(0, 200))
   const assetById = new Map<number, Asset>(assets.results.map((asset) => [asset.id, asset]))
   const statsById = new Map(stats.map((row) => [row.traderId, row]))
+  if (statsById.size === 0)
+    throw new DeskError(
+      404,
+      'UNKNOWN_DESK',
+      'None of those trader ids exist on Centaur. Open the house desk and swap a chair from there.',
+    )
 
   const candidatesByChair = await Promise.all(
     CHAIRS.map((chair) =>
@@ -393,7 +404,7 @@ export async function buildDesk(ids: number[]): Promise<DeskView> {
       found ??
       ({
         traderId,
-        name: statsRow?.source?.displayName ?? 'Trader #' + traderId,
+        name: statsRow?.source?.displayName ?? 'Unrated #' + traderId,
         handle: statsRow?.source?.handle ?? null,
         avatarUrl: statsRow?.source?.avatarUrl ?? null,
         profileUrl: statsRow?.source?.profileUrl ?? null,
@@ -408,6 +419,7 @@ export async function buildDesk(ids: number[]): Promise<DeskView> {
         coverage: statsRow?.summary.timeBasedPerformances['30D']?.coverage?.ratio ?? null,
         specialization: 0,
         rankInClass: 0,
+        rated: Boolean(statsRow),
         sampleAssets: (statsRow?.summary.assetFocus ?? []).slice(0, 3).map((row) => ({
           symbol: assetById.get(row.assetId)?.symbol ?? '#' + row.assetId,
           share: row.sharePercentage,
@@ -539,6 +551,7 @@ function sampleCandidates(chair: Chair): Candidate[] {
     sharpe: { '1D': 0.2, '7D': 0.6, '30D': 1.1 },
     positions: 12,
     coverage: 0.8,
+    rated: true,
     sampleAssets: [] as { symbol: string; share: number }[],
   }
   const labels = ['specialist', 'generalist', 'commentator']

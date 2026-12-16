@@ -290,6 +290,29 @@ a {
   flex: 0 0 auto;
   object-fit: cover;
   border: 1px solid var(--line-strong);
+}
+
+/* Avatar = remote image as a background over the initials. If the image 403s the background
+   paints nothing and the initials stay visible — no JS, no broken-image glyph. */
+.avatar-wrap {
+  position: relative;
+  flex: 0 0 auto;
+  border-radius: 50%;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  background: #161b22;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: #cfd6df;
+  text-transform: uppercase;
+}
+.avatar-wrap {
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
   background: var(--bg-raised);
   display: grid;
   place-items: center;
@@ -299,6 +322,7 @@ a {
 }
 
 .seat-trader .name {
+  margin: 0;
   font-size: 15.5px;
   font-weight: 600;
   letter-spacing: -0.01em;

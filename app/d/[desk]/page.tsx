@@ -1,5 +1,5 @@
 import type { Metadata } from 'next'
-import Link from 'next/link'
+import { notFound } from 'next/navigation'
 import { headers } from 'next/headers'
 import { buildDesk, type DeskView } from '../../../lib/desk'
 import { parseDeskKey } from '../../../lib/metrics'
@@ -29,7 +29,8 @@ export async function generateMetadata({ params }: { params: Promise<Params> }):
       'ThreeChairs · ' +
       names +
       (typeof winRate === 'number' ? ' · ' + Math.round(winRate) + '% 30D win' : '')
-    const image = '/api/og?d=' + ids.join('--')
+    const base = await origin()
+    const image = base + '/api/og?d=' + ids.join('--')
     return {
       title,
       description:
@@ -52,16 +53,7 @@ export default async function DeskPage({
   const { desk: raw } = await params
   const { vs } = await searchParams
   const ids = parseDeskKey(raw)
-
-  if (!ids)
-    return (
-      <main className="shell">
-        <div className="notice">
-          That desk link is malformed. A desk is three trader IDs joined by two dashes, for example{' '}
-          <Link href="/">open the house desk</Link> and swap a chair from there.
-        </div>
-      </main>
-    )
+  if (!ids) notFound()
 
   try {
     const desk = await buildDesk(ids)
