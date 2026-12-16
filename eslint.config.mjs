@@ -7,5 +7,13 @@ export default defineConfig([
   ...nextTypes,
   // Remote feed media comes from the API. It uses direct, lazy image loads, not a server proxy.
   { rules: { '@next/next/no-img-element': 'off' } },
-  globalIgnores(['.next/**', 'next-env.d.ts', 'test-results/**', 'playwright-report/**']),
+  globalIgnores([
+    '.next/**',
+    '.open-next/**',
+    '.wrangler/**',
+    'coverage/**',
+    'next-env.d.ts',
+    'test-results/**',
+    'playwright-report/**',
+  ]),
 ])

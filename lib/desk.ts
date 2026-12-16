@@ -1,7 +1,10 @@
 import 'server-only'
+import { TTL } from './cache'
 import {
   cached,
+  CentaurApiError,
   createCentaurClient,
+  serverClock,
   type Asset,
   type AssetClass,
   type CentaurClient,
@@ -10,6 +13,7 @@ import {
   type PerformanceWindow,
   type TraderRanking,
   type TraderStats,
+  type TradeView,
 } from './centaur'
 import { primeConfigFromFile, readConfig } from './server/config'
 import { actionRate, mean, type ActionRate } from './metrics'
@@ -53,7 +57,7 @@ export const CHAIRS: Chair[] = [
   },
 ]
 
-const TTL = { classes: 30 * 60_000, candidates: 10 * 60_000, desk: 60_000 }
+// Cache windows live in lib/cache.ts, so the UI can quote the numbers this module obeys.
 
 export type WindowSet = Partial<Record<PerformanceWindow, number | null>>
 
@@ -74,6 +78,9 @@ export type Candidate = {
   coverage: number | null
   specialization: number
   rankInClass: number
+  /** True when win/median/positions were measured inside this chair's asset classes (the same
+   *  sample as `n`), false when they are the trader's all-asset record. The card says which. */
+  scoped: boolean
   /** False when Centaur has no scored record for this trader id at all. Unrated seats are
    *  shown as unrated and kept out of the desk composite instead of polluting it with zeros. */
   rated: boolean
@@ -130,6 +137,8 @@ export type DeskView = {
   reach: number
   serverTime: string
   mode: 'live' | 'sample'
+  /** True when /v2/views answered 403 (beta scope) and the view window came from /v2/feed. */
+  viewsDegraded?: boolean
 }
 
 export class DeskError extends Error {
@@ -200,7 +209,8 @@ async function classAssets(api: CentaurClient, chair: Chair): Promise<ChairAsset
         ),
       )
       for (const page of lists)
-        for (const asset of page.results) if (!symbols.has(asset.id)) symbols.set(asset.id, asset.symbol)
+        for (const asset of page.results)
+          if (!symbols.has(asset.id)) symbols.set(asset.id, asset.symbol)
     }
     return { ids: [...symbols.keys()].slice(0, 200), symbols }
   })
@@ -208,11 +218,7 @@ async function classAssets(api: CentaurClient, chair: Chair): Promise<ChairAsset
 
 function windowSet(
   stats: TraderStats | undefined,
-  field:
-    | 'winRatePercentage'
-    | 'medianReturnPercentage'
-    | 'averageReturnPercentage'
-    | 'sharpeRatio',
+  field: 'winRatePercentage' | 'medianReturnPercentage' | 'averageReturnPercentage' | 'sharpeRatio',
 ): WindowSet {
   const out: WindowSet = { '1D': null, '7D': null, '30D': null }
   const windows = stats?.summary.timeBasedPerformances
@@ -257,6 +263,9 @@ function toCandidate(
     coverage: ranking.timeBasedPerformance?.coverage?.ratio ?? null,
     specialization: specialization(stats, chairAssetIds),
     rankInClass: ranking.rank,
+    // The stats call for a chair is filtered to that chair's asset ids, so these numbers and the
+    // ranking's positionsCount come from one sample instead of two different ones.
+    scoped: true,
     rated: Boolean(stats),
     sampleAssets: focus
       .map((row) => ({
@@ -269,7 +278,7 @@ function toCandidate(
 
 /** Candidates for one chair: rank by Centaur's 30D win rate inside that chair's asset classes,
  *  then keep the traders whose own book is actually concentrated in those classes.
- *  Cascade (documented in the README): minPositions 3 -> 1, win_rate -> average_return. */
+ *  Cascade (documented in the README): minPositions 3 -> 1, win_rate -> avg_return. */
 export async function chairCandidates(chair: Chair): Promise<Candidate[]> {
   if (!isLive()) return sampleCandidates(chair)
   const api = client()
@@ -282,7 +291,7 @@ export async function chairCandidates(chair: Chair): Promise<Candidate[]> {
     for (const attempt of [
       { metric: 'win_rate' as const, minPositions: 3 },
       { metric: 'win_rate' as const, minPositions: 1 },
-      { metric: 'average_return' as const, minPositions: 1 },
+      { metric: 'avg_return' as const, minPositions: 1 },
     ]) {
       const page = await api.rankings({
         assetIds: ids,
@@ -297,7 +306,7 @@ export async function chairCandidates(chair: Chair): Promise<Candidate[]> {
     if (!rankings.length) return []
 
     const rankedIds = rankings.slice(0, 40).map((row) => row.traderId)
-    const stats = await api.traderStats(rankedIds)
+    const stats = await api.traderStats(rankedIds, ids)
     const statsById = new Map(stats.map((row) => [row.traderId, row]))
 
     const chairSet = new Set(ids)
@@ -322,7 +331,8 @@ export async function chairCandidates(chair: Chair): Promise<Candidate[]> {
 
 export function chairForAssetClass(assetClass: string): ChairCode | null {
   if (assetClass === 'crypto') return 'crypto'
-  if (assetClass === 'stocks' || assetClass === 'indices' || assetClass === 'equities') return 'equities'
+  if (assetClass === 'stocks' || assetClass === 'indices' || assetClass === 'equities')
+    return 'equities'
   if (assetClass === 'commodities' || assetClass === 'fx') return 'macro'
   return null
 }
@@ -345,7 +355,9 @@ function compositeOf(seats: Candidate[]) {
   }
 }
 
-/** The default desk: the strongest specialist Centaur ranks first in each chair. */
+/** The default desk: the strongest specialist Centaur ranks first in each chair, with the ids
+ *  de-duplicated across chairs — two chairs can be headed by the same cross-asset trader, and
+ *  `/d/x--x--y` is an invalid desk (400) rather than a page. */
 export async function houseDeskIds(): Promise<number[]> {
   const lists = await Promise.all(
     CHAIRS.map((chair) =>
@@ -355,27 +367,111 @@ export async function houseDeskIds(): Promise<number[]> {
       }),
     ),
   )
-  return lists.map((list) => list[0]?.traderId ?? 0)
+  const used = new Set<number>()
+  for (const list of lists) {
+    const pick = list.find((candidate) => candidate.rated && !used.has(candidate.traderId))
+    if (!pick) return []
+    used.add(pick.traderId)
+  }
+  return [...used]
 }
 
-export async function buildDesk(ids: number[]): Promise<DeskView> {
-  if (!isLive()) return sampleDesk(ids)
-  if (ids.length !== 3 || new Set(ids).size !== 3)
-    throw new DeskError(400, 'INVALID_DESK', 'A desk needs three distinct traders.')
+/**
+ * /v2/views sits behind a beta scope: a key without `views.read` gets 403, and one 403 inside
+ * Promise.all used to blank the whole page. Fall back to the same views as they arrive in
+ * /v2/feed (standard `feed.read`) and let the UI say the window is degraded.
+ */
+async function viewsWindow(
+  api: CentaurClient,
+  ids: number[],
+  startTime: string,
+  endTime: string,
+): Promise<{ views: TradeView[]; degraded: boolean }> {
+  try {
+    const page = await api.views(ids, startTime, endTime)
+    return { views: page.results, degraded: false }
+  } catch (error) {
+    if (!(error instanceof CentaurApiError) || (error.status !== 403 && error.status !== 401))
+      throw error
+    try {
+      // /v2/feed caps limit at 100 (limit=200 returns 422 VALIDATION_ERROR).
+      const feed = await api.feed({
+        traderIds: ids,
+        kinds: 'trade,view',
+        startTime,
+        endTime,
+        limit: 100,
+      })
+      const views: TradeView[] = []
+      for (const item of feed.results)
+        for (const view of item.views ?? [])
+          views.push({
+            id: view.id,
+            traderId: view.traderId,
+            assetId: view.assetId,
+            direction: view.direction,
+            writtenAt: item.writtenAt,
+          })
+      return { views, degraded: true }
+    } catch {
+      return { views: [], degraded: true }
+    }
+  }
+}
 
+/**
+ * One build per desk key per minute. /d/[desk] used to build twice (metadata then page) and every
+ * `Link` in the swap drawer prefetched a whole new build, so one drawer open could cost dozens of
+ * upstream reads against a 1,000/hour key.
+ */
+export function buildDesk(ids: number[]): Promise<DeskView> {
+  if (!isLive()) return Promise.resolve(sampleDesk(ids))
+  if (ids.length !== 3 || new Set(ids).size !== 3)
+    return Promise.reject(
+      new DeskError(400, 'INVALID_DESK', 'A desk needs three distinct traders.'),
+    )
+  return cached('desk:' + ids.join('--'), TTL.desk, () => buildDeskLive(ids))
+}
+
+async function buildDeskLive(ids: number[]): Promise<DeskView> {
   const api = client()
-  const [stats, open, views30, positions30, feed] = await Promise.all([
+
+  // The three chair boards do not depend on the desk reads, so they start at the same time: the
+  // cold path costs one round of upstream calls, not two.
+  const chairsPending = Promise.all(
+    CHAIRS.map((chair) =>
+      chairCandidates(chair).catch((error: unknown) => {
+        console.error('[desk] chair ' + chair.code + ' failed', error)
+        return [] as Candidate[]
+      }),
+    ),
+  )
+
+  const [stats, open, viewsResult, positions30, feed] = await Promise.all([
     api.traderStats(ids),
     api.openPositions(ids),
-    api.views(ids, isoDaysAgo(30), isoNow()),
+    viewsWindow(api, ids, isoDaysAgo(30), isoNow()),
     api.positions(ids, isoDaysAgo(30), isoNow()),
-    api.feed({ traderIds: ids, kinds: 'view', startTime: isoDaysAgo(7), endTime: isoNow(), limit: 60 }),
+    api
+      .feed({
+        traderIds: ids,
+        kinds: 'trade,view',
+        startTime: isoDaysAgo(7),
+        endTime: isoNow(),
+        limit: 60,
+      })
+      .catch(() => ({
+        results: [],
+        meta: { hasMore: false, nextCursor: null, serverTime: isoNow() },
+      })),
   ])
+  const views30 = viewsResult
 
   const assetIds = new Set<number>()
   for (const row of open.results) assetIds.add(row.assetId)
   for (const item of feed.results) for (const view of item.views ?? []) assetIds.add(view.assetId)
-  for (const row of stats) for (const focus of row.summary.assetFocus ?? []) assetIds.add(focus.assetId)
+  for (const row of stats)
+    for (const focus of row.summary.assetFocus ?? []) assetIds.add(focus.assetId)
   const assets = await api.assetsByIds([...assetIds].slice(0, 200))
   const assetById = new Map<number, Asset>(assets.results.map((asset) => [asset.id, asset]))
   const statsById = new Map(stats.map((row) => [row.traderId, row]))
@@ -386,14 +482,7 @@ export async function buildDesk(ids: number[]): Promise<DeskView> {
       'None of those trader ids exist on Centaur. Open the house desk and swap a chair from there.',
     )
 
-  const candidatesByChair = await Promise.all(
-    CHAIRS.map((chair) =>
-      chairCandidates(chair).catch((error: unknown) => {
-        console.error('[desk] chair ' + chair.code + ' failed', error)
-        return [] as Candidate[]
-      }),
-    ),
-  )
+  const candidatesByChair = await chairsPending
 
   const seatFor = (traderId: number, index: number): ChairView => {
     const chair = CHAIRS[index]
@@ -419,28 +508,40 @@ export async function buildDesk(ids: number[]): Promise<DeskView> {
         coverage: statsRow?.summary.timeBasedPerformances['30D']?.coverage?.ratio ?? null,
         specialization: 0,
         rankInClass: 0,
+        // No chair board has this trader, so these are the all-asset numbers: the card labels them
+        // differently instead of pretending they were measured inside the chair.
+        scoped: false,
         rated: Boolean(statsRow),
         sampleAssets: (statsRow?.summary.assetFocus ?? []).slice(0, 3).map((row) => ({
           symbol: assetById.get(row.assetId)?.symbol ?? '#' + row.assetId,
           share: row.sharePercentage,
         })),
       } satisfies Candidate)
-    // Resolve the seat's top assets with the full desk asset map (covers cross-class focus too).
-    const focusRows = (statsRow?.summary.assetFocus ?? [])
-      .slice(0, 3)
-      .map((row) => ({
-        symbol: assetById.get(row.assetId)?.symbol ?? '',
-        share: row.sharePercentage,
-      }))
-      .filter((row) => row.symbol)
-    if (focusRows.length) seat.sampleAssets = focusRows
-    if (!found) seat.rankInClass = 0
+    if (!found) {
+      // Unlisted seat fallback: resolve top assets with the full desk asset map.
+      const focusRows = (statsRow?.summary.assetFocus ?? [])
+        .slice(0, 3)
+        .map((row) => ({
+          symbol: assetById.get(row.assetId)?.symbol ?? '',
+          share: row.sharePercentage,
+        }))
+        .filter((row) => row.symbol)
+      if (focusRows.length) seat.sampleAssets = focusRows
+      seat.rankInClass = 0
+    }
 
     return {
       chair,
       seat,
-      // The drawer always shows the current seat plus the strongest alternatives.
-      candidates: [seat, ...list.filter((candidate) => candidate.traderId !== traderId)].slice(0, 12),
+      // The drawer shows the current seat plus the strongest alternatives that are not already
+      // sitting at another chair: a cross-asset trader appears on two boards, and linking
+      // /d/x--x--y would 404 on the reader instead of showing a desk.
+      candidates: [
+        seat,
+        ...list.filter(
+          (candidate) => candidate.traderId !== traderId && !ids.includes(candidate.traderId),
+        ),
+      ].slice(0, 12),
     }
   }
 
@@ -450,12 +551,18 @@ export async function buildDesk(ids: number[]): Promise<DeskView> {
   const byTrader: Record<number, ActionRate> = {}
   for (const traderId of ids)
     byTrader[traderId] = actionRate(
-      views30.results.filter((view) => view.traderId === traderId),
+      views30.views.filter((view) => view.traderId === traderId),
       positions30.results.filter((position) => position.traderId === traderId),
+      // A trader who is holding the same side right now is not "talk only": the entry exists, it
+      // just predates the post. Without this the scorecard called positions that the radar showed
+      // as ARMED · IN POSITION unbacked talk.
+      open.results.filter((position) => position.traderId === traderId),
     )
-  const deskAction = actionRate(views30.results, positions30.results)
+  const deskAction = actionRate(views30.views, positions30.results, open.results)
 
-  const openIds = new Set(open.results.map((row) => row.traderId + ':' + row.assetId + ':' + row.direction))
+  const openIds = new Set(
+    open.results.map((row) => row.traderId + ':' + row.assetId + ':' + row.direction),
+  )
   const chairOfTrader = new Map<number, ChairCode>(ids.map((id, index) => [id, CHAIRS[index].code]))
 
   const book: BookRow[] = open.results
@@ -515,8 +622,9 @@ export async function buildDesk(ids: number[]): Promise<DeskView> {
     book,
     radar: balanced.slice(0, 10),
     reach: seats.reduce((sum, seat) => sum + (seat.audienceCount ?? 0), 0),
-    serverTime: open.meta.serverTime || views30.meta.serverTime || isoNow(),
+    serverTime: open.meta.serverTime || views30.views[0]?.writtenAt || isoNow(),
     mode: 'live',
+    viewsDegraded: viewsResult.degraded,
   }
 }
 
@@ -527,11 +635,12 @@ function cleanText(text: string | null | undefined): string {
 }
 
 export function isoNow(): string {
-  return new Date().toISOString()
+  // Anchored on Centaur's clock (last successful read), never the reader's machine clock.
+  return serverClock()
 }
 
 export function isoDaysAgo(days: number): string {
-  return new Date(Date.now() - days * 86_400_000).toISOString()
+  return new Date(Date.parse(serverClock()) - days * 86_400_000).toISOString()
 }
 
 // ---------------------------------------------------------------- sample mode
@@ -552,6 +661,7 @@ function sampleCandidates(chair: Chair): Candidate[] {
     positions: 12,
     coverage: 0.8,
     rated: true,
+    scoped: true,
     sampleAssets: [] as { symbol: string; share: number }[],
   }
   const labels = ['specialist', 'generalist', 'commentator']
@@ -579,9 +689,9 @@ export function sampleDesk(ids: number[]): DeskView {
     chairs,
     composite: compositeOf(seats),
     actionRate: {
-      desk: { rate: 62.5, backed: 5, unbacked: 3, positions: 8 },
+      desk: { rate: 62.5, backed: 5, unbacked: 3, positions: 8, held: 0 },
       byTrader: Object.fromEntries(
-        ids.map((id) => [id, { rate: 60, backed: 2, unbacked: 1, positions: 3 }]),
+        ids.map((id) => [id, { rate: 60, backed: 2, unbacked: 1, positions: 3, held: 0 }]),
       ),
     },
     book: [],

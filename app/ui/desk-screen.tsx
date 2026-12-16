@@ -1,6 +1,14 @@
 import Link from 'next/link'
 import type { Candidate, ChairView, DeskView } from '../../lib/desk'
-import { clampText, compact, formatPct, formatPrice, relativeAge } from '../../lib/metrics'
+import {
+  clampText,
+  compact,
+  compareDesks,
+  describeAction,
+  formatPct,
+  formatPrice,
+  relativeAge,
+} from '../../lib/metrics'
 import { Avatar } from './avatar'
 import { CopyButton } from './copy-button'
 
@@ -9,21 +17,26 @@ function pctClass(value: number | null | undefined) {
   return value > 0 ? 'pos' : value < 0 ? 'neg' : ''
 }
 
-
-function swapHref(ids: number[], chairIndex: number, nextTraderId: number, current: string) {
+/**
+ * A swap is the viral unit: picking a different trader for one chair must produce a URL that still
+ * carries the desk it is trying to beat (`?vs=`), otherwise the head-to-head card and the X unfurl
+ * never exist. Swapping back to the baseline collapses to the plain permalink.
+ */
+function swapHref(ids: number[], chairIndex: number, nextTraderId: number, vsPath: string | null) {
   const next = [...ids]
   next[chairIndex] = nextTraderId
-  return `/d/${next.join('--')}${current}`
+  const key = next.join('--')
+  return vsPath && vsPath !== key ? `/d/${key}?vs=${vsPath}` : `/d/${key}`
 }
 
 function SeatCard({
   view,
   ids,
-  search,
+  vsPath,
 }: {
   view: ChairView
   ids: number[]
-  search: string
+  vsPath: string | null
 }) {
   const { chair, seat, candidates } = view
   const chairIndex = ids.indexOf(seat.traderId)
@@ -58,7 +71,7 @@ function SeatCard({
       <div className="seat-metrics">
         <div>
           <div className="v">{formatPct(seat.winRate['30D'], 0)}</div>
-          <div className="k">30D win</div>
+          <div className="k">{seat.scoped ? '30D win · class' : '30D win · all'}</div>
         </div>
         <div>
           <div className="v">{formatPct(seat.medianReturn['30D'], 1, true)}</div>
@@ -95,7 +108,10 @@ function SeatCard({
               {candidates.map((candidate: Candidate) => (
                 <Link
                   key={candidate.traderId}
-                  href={swapHref(ids, chairIndex, candidate.traderId, search)}
+                  href={swapHref(ids, chairIndex, candidate.traderId, vsPath)}
+                  // Every drawer link used to prefetch a full desk build: opening one drawer fired
+                  // a dozen upstream reads against a 1,000/hour key.
+                  prefetch={false}
                   className={candidate.traderId === seat.traderId ? 'current' : ''}
                 >
                   <span>
@@ -106,7 +122,8 @@ function SeatCard({
                     </span>
                   </span>
                   <span className="meta">
-                    {formatPct(candidate.winRate['30D'], 0)} · {Math.round(candidate.specialization * 100)}%
+                    {formatPct(candidate.winRate['30D'], 0)} ·{' '}
+                    {Math.round(candidate.specialization * 100)}%
                     {candidate.traderId === seat.traderId ? ' · seat' : ''}
                   </span>
                 </Link>
@@ -142,16 +159,10 @@ function Scorecard({ desk }: { desk: DeskView }) {
       <div className="score-foot">
         <span>med 30D {formatPct(desk.composite.medianReturn['30D'], 1, true)}</span>
         <span>n={desk.composite.positions}</span>
-        <span>
-          action rate{' '}
-          {desk.actionRate.desk.rate === null ? '—' : Math.round(desk.actionRate.desk.rate) + '%'}
-        </span>
+        <span>talk vs action {describeAction(desk.actionRate.desk).value}</span>
       </div>
       <div className="score-foot" style={{ marginTop: 8 }}>
-        <span>
-          {desk.actionRate.desk.positions} positions · {desk.actionRate.desk.unbacked} unbacked views
-          (30D)
-        </span>
+        <span>{describeAction(desk.actionRate.desk).detail}</span>
       </div>
     </aside>
   )
@@ -167,7 +178,8 @@ function Book({ desk }: { desk: DeskView }) {
       <div className="rows">
         {desk.book.length === 0 && (
           <div className="empty">
-            These three have nothing open right now. That is a signal too: no exposure, no story.
+            None of these three has anything open right now. What they have been saying is in the
+            radar below.
           </div>
         )}
         {desk.book.map((row) => (
@@ -205,8 +217,8 @@ function Radar({ desk }: { desk: DeskView }) {
       <div className="rows">
         {desk.radar.length === 0 && (
           <div className="empty">
-            No directional views from these seats in the last 7 days. Conviction without words: only
-            positions, which you can see in the live book.
+            No directional views from these seats in the last 7 days. What they hold is in the live
+            book.
           </div>
         )}
         {desk.radar.map((row) => (
@@ -223,8 +235,8 @@ function Radar({ desk }: { desk: DeskView }) {
               </div>
               <div className="sub">
                 {row.traderName}
-                {row.handle ? ' @' + row.handle : ''} · {relativeAge(row.writtenAt, desk.serverTime)}{' '}
-                ago · {row.platform}
+                {row.handle ? ' @' + row.handle : ''} ·{' '}
+                {relativeAge(row.writtenAt, desk.serverTime)} ago · {row.platform}
               </div>
               {row.text && <div className="text">{clampText(row.text, 200)}</div>}
             </div>
@@ -244,25 +256,33 @@ export function DeskScreen({
   challenger?: DeskView
   shareUrl: string
 }) {
-  const seatNames = desk.chairs.map((row) => '#' + row.chair.index + ' ' + row.seat.name).join('  ·  ')
-  const challengerNames = challenger
-    ? challenger.chairs.map((row) => row.seat.name).join(' vs ')
-    : ''
-  const deltaWin =
-    challenger && desk.composite.winRate['30D'] !== null && challenger.composite.winRate['30D'] !== null
-      ? (challenger.composite.winRate['30D'] as number) - (desk.composite.winRate['30D'] as number)
-      : null
-  const deltaMedian =
-    challenger &&
-    desk.composite.medianReturn['30D'] !== null &&
-    challenger.composite.medianReturn['30D'] !== null
-      ? (challenger.composite.medianReturn['30D'] as number) -
-        (desk.composite.medianReturn['30D'] as number)
-      : null
+  const seatNames = desk.chairs
+    .map((row) => '#' + row.chair.index + ' ' + row.seat.name)
+    .join('  ·  ')
+  const baselineNames = challenger ? challenger.chairs.map((row) => row.seat.name).join(' · ') : ''
+  const comparison = challenger
+    ? compareDesks(
+        desk.composite.winRate['30D'],
+        challenger.composite.winRate['30D'],
+        desk.composite.medianReturn['30D'],
+        challenger.composite.medianReturn['30D'],
+      )
+    : null
+  const deltaWin = comparison?.deltaWin ?? null
+  const deltaMedian = comparison?.deltaMedian ?? null
+  const deskWins = comparison?.outcome === 'win'
+  const draw = comparison?.outcome === 'draw'
+  // Keep comparing against the original baseline when the reader swaps a second chair.
+  const vsPath = challenger ? challenger.path : desk.path
+  const ogHref = '/api/og?d=' + desk.path + (challenger ? '&vs=' + challenger.path : '')
 
-  const postText = challenger
-    ? `My 3-chair desk beat ${challengerNames} on verified 30D Centaur data.${deltaWin !== null ? ' Win rate ' + (deltaWin > 0 ? '+' : '') + deltaWin.toFixed(1) + 'pts.' : ''} Swap a chair to beat it: ${shareUrl} @centaur_io`
-    : `My All-Weather desk: ${seatNames}. Verified 30D record on live Centaur data — swap a chair and beat it: ${shareUrl} @centaur_io`
+  const postText = !challenger
+    ? `My All-Weather desk: ${seatNames}. 30D record verified on live Centaur data. Swap a chair and beat it: ${shareUrl} @centaur_io`
+    : draw
+      ? `I swapped one chair and my desk is dead level with ${baselineNames} on verified 30D Centaur data. Break the tie: ${shareUrl} @centaur_io`
+      : deskWins
+        ? `I swapped one chair: my desk now beats ${baselineNames} by ${Math.abs(deltaWin ?? 0)} pts of 30D win rate on verified Centaur data. Beat it: ${shareUrl} @centaur_io`
+        : `I swapped a chair against ${baselineNames} and still trail by ${Math.abs(deltaWin ?? 0)} pts on verified 30D Centaur data. Take the other side: ${shareUrl} @centaur_io`
 
   return (
     <main className="shell">
@@ -272,7 +292,11 @@ export function DeskScreen({
           <span>cross-asset prop desk</span>
         </div>
         <nav>
-          <a href="https://docs.centaur.io/guides/rest/signal-intelligence" target="_blank" rel="noreferrer">
+          <a
+            href="https://docs.centaur.io/guides/rest/signal-intelligence"
+            target="_blank"
+            rel="noreferrer"
+          >
             Centaur API
           </a>
           <a href="https://centaur.io" target="_blank" rel="noreferrer">
@@ -289,24 +313,36 @@ export function DeskScreen({
 
       {challenger && (
         <section className="matchup" aria-label="Head to head">
-          <div className={'side ' + ((deltaWin ?? 0) < 0 ? 'win' : '')}>
-            <h3>Challenger</h3>
-            <div className="names">{challengerNames}</div>
+          <div className={'side ' + (!draw && !deskWins ? 'win' : '')}>
+            <h3>Baseline · before the swap</h3>
+            <div className="names">{baselineNames}</div>
             <div className="big">{formatPct(challenger.composite.winRate['30D'], 0)}</div>
           </div>
           <div className="delta">
             <div>
-              <div className="num" style={{ color: (deltaWin ?? 0) >= 0 ? 'var(--crypto)' : 'var(--up)' }}>
-                {deltaWin === null ? '—' : (deltaWin > 0 ? '+' : '') + deltaWin.toFixed(1) + ' pts'}
+              <div
+                className="num"
+                style={{ color: deskWins ? 'var(--up)' : draw ? 'var(--ink-dim)' : 'var(--down)' }}
+              >
+                {deltaWin === null
+                  ? '—'
+                  : (deltaWin > 0 ? '+' : '') +
+                    deltaWin +
+                    (Math.abs(deltaWin) === 1 ? ' pt' : ' pts')}
               </div>
-              <div className="lbl">30D win-rate edge</div>
+              <div className="lbl">
+                {draw ? 'dead level on 30D win rate' : deskWins ? 'your desk leads' : 'you trail'}
+              </div>
               <div className="lbl" style={{ marginTop: 10 }}>
-                med ret {deltaMedian === null ? '—' : (deltaMedian > 0 ? '+' : '') + deltaMedian.toFixed(2) + '%'}
+                med ret{' '}
+                {deltaMedian === null
+                  ? '—'
+                  : (deltaMedian > 0 ? '+' : '') + deltaMedian.toFixed(2) + '%'}
               </div>
             </div>
           </div>
-          <div className={'side ' + ((deltaWin ?? 0) > 0 ? 'win' : '')}>
-            <h3>Defender · this desk</h3>
+          <div className={'side ' + (!draw && deskWins ? 'win' : '')}>
+            <h3>Your desk · after the swap</h3>
             <div className="names">{seatNames}</div>
             <div className="big">{formatPct(desk.composite.winRate['30D'], 0)}</div>
           </div>
@@ -316,16 +352,18 @@ export function DeskScreen({
       <section className="hero">
         <div>
           <div className="kicker">
-            {challenger ? 'Head to head · same window, same server clock' : 'Draft · verify · challenge'}
+            {challenger
+              ? 'Head to head · same window, same server clock'
+              : 'Draft · verify · challenge'}
           </div>
           <h1>
-            Three seats. Three asset classes. <em>Zero</em> vibes.
+            Three seats, three asset classes, and a <em>tracked</em> record behind each.
           </h1>
           <p>
-            Everyone follows fifty loud accounts. Almost none of them post their positions. ThreeChairs
-            drafts one verified specialist per chair — crypto, equities &amp; indices, commodities &amp;
-            FX — straight from Centaur&apos;s tracked record, so the desk you argue about is made of
-            trades, not timelines.
+            Everyone follows fifty loud accounts. Almost none of them post their positions.
+            ThreeChairs drafts one verified specialist per chair (crypto, equities &amp; indices,
+            commodities &amp; FX) straight from Centaur&apos;s tracked record, so the desk you argue
+            about is built out of trades Centaur logged.
           </p>
         </div>
         <Scorecard desk={desk} />
@@ -333,7 +371,7 @@ export function DeskScreen({
 
       <section className="chairs" aria-label="Desk chairs">
         {desk.chairs.map((view) => (
-          <SeatCard key={view.chair.code} view={view} ids={desk.ids} search="" />
+          <SeatCard key={view.chair.code} view={view} ids={desk.ids} vsPath={vsPath} />
         ))}
       </section>
 
@@ -344,10 +382,11 @@ export function DeskScreen({
 
       <section className="challenge">
         <div className="pitch">
-          <b>Swap one chair. Beat this desk.</b>
+          <b>Swap one chair and beat this desk.</b>
           <p>
-            Everything on this page is a permalink. Change any seat and the URL becomes a head-to-head
-            — same 30-day window, same Centaur server clock, verified numbers on both sides.
+            Everything on this page is a permalink. Change any seat and the URL becomes a
+            head-to-head, measured over the same 30-day window and the same Centaur server clock,
+            with verified numbers on both sides.
           </p>
         </div>
         <div className="actions">
@@ -360,7 +399,7 @@ export function DeskScreen({
           >
             Post this desk on X
           </a>
-          <a className="btn primary" href={'/api/og?d=' + desk.ids.join('--')} target="_blank" rel="noreferrer">
+          <a className="btn primary" href={ogHref} target="_blank" rel="noreferrer">
             Open 1200×630 card
           </a>
         </div>
@@ -373,14 +412,26 @@ export function DeskScreen({
         </p>
       )}
 
+      {desk.viewsDegraded && (
+        <p className="notice">
+          VIEW WINDOW DEGRADED · this key has no beta <code>views.read</code> scope, so the 30D view
+          window is rebuilt from the standard feed. Entry backing is still measured per post.
+        </p>
+      )}
+
       <footer className="foot">
         <span>
           Data · Centaur API v2 ({desk.mode === 'live' ? 'live reads' : 'sample'}) · server clock{' '}
           {desk.serverTime.slice(11, 19)} UTC
         </span>
         <span>
-          Action rate = positions / (positions + views with no entry inside 72h) ·{' '}
-          <a href="https://github.com/centaur-io/centaur-api-examples" target="_blank" rel="noreferrer">
+          Seat metrics are measured inside the chair&apos;s asset classes · talk vs action = entries
+          / (entries + posts no entry followed within 72h) ·{' '}
+          <a
+            href="https://github.com/centaur-io/centaur-api-examples"
+            target="_blank"
+            rel="noreferrer"
+          >
             contract notes
           </a>
         </span>

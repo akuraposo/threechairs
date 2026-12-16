@@ -1,5 +1,5 @@
 {
-  "name": "centaur-api-examples",
+  "name": "threechairs",
   "version": "0.1.0",
   "private": true,
   "type": "module",
@@ -17,8 +17,7 @@
     "check-types": "next typegen && tsc --noEmit",
     "lint": "eslint . && prettier --check .",
     "test": "vitest run",
-    "test:browser": "playwright test",
-    "recipe": "node recipes/feed.ts"
+    "test:browser": "playwright test"
   },
   "dependencies": {
     "next": "16.5.2",
@@ -49,5 +48,6 @@
     "@next/eslint-plugin-next": {
       "fast-glob": "npm:tinyglobby@0.2.17"
     }
-  }
+  },
+  "description": "Draft a three-chair cross-asset prop desk from live Centaur API v2 trader data, then swap a chair and beat it."
 }

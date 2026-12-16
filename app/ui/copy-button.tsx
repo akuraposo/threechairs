@@ -27,7 +27,11 @@ export function CopyButton({ value, label }: { value: string; label: string }) {
 
   return (
     <button className="btn" onClick={copy} type="button">
-      {state === 'done' ? 'Link copied' : state === 'fail' ? 'Copy failed — select the URL' : label}
+      {state === 'done'
+        ? 'Link copied'
+        : state === 'fail'
+          ? 'Copy failed, use the address bar'
+          : label}
     </button>
   )
 }

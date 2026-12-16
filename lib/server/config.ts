@@ -32,17 +32,16 @@ export function readConfig(): RuntimeConfig {
 /** Node-only warm-up: reads the local convenience file once when no env var is set. */
 export function primeConfigFromFile(): void {
   if (process.env.CENTAUR_API_KEY?.trim() || memo.has('cfg')) return
-  if (!process.versions?.node) return
+  // Workers under nodejs_compat expose `process.versions.node`, but `eval` is still off-limits
+  // there — so ask for the builtin modules explicitly instead of eval('require').
+  const getBuiltin = (process as unknown as { getBuiltinModule?: (id: string) => unknown })
+    .getBuiltinModule
+  if (typeof getBuiltin !== 'function') return
   try {
-    const req = eval('require') as (id: string) => unknown
-    const fs = req('node:fs') as typeof import('node:fs')
-    const path = req('node:path') as typeof import('node:path')
+    const fs = getBuiltin('node:fs') as typeof import('node:fs')
+    const path = getBuiltin('node:path') as typeof import('node:path')
     const raw = fs.readFileSync(path.join(process.cwd(), 'centaur_api_key.txt'), 'utf8')
-    const found = raw
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line && !line.startsWith('#'))
-      .pop()
+    const found = tidy(raw)
     if (found && found.length > 20) memo.set('cfg', { mode: 'live', apiKey: found, source: 'file' })
   } catch {
     /* no local key file: stay in sample mode */

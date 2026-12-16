@@ -1,6 +1,6 @@
 import { connection } from 'next/server'
-import { headers } from 'next/headers'
-import { buildDesk, houseDeskIds } from '../lib/desk'
+import { buildDesk, houseDeskIds, type DeskView } from '../lib/desk'
+import { siteOrigin } from '../lib/site'
 import { DeskScreen } from './ui/desk-screen'
 import { ErrorScreen } from './ui/error-screen'
 
@@ -9,16 +9,15 @@ export const revalidate = 0
 type Meta = { title: string; description: string; image?: string }
 
 export async function generateMetadata(): Promise<import('next').Metadata> {
-  const base = await shareOrigin()
+  const base = await siteOrigin()
   let card: Meta = {
-    title: 'ThreeChairs — draft a 3-chair cross-asset prop desk',
+    title: 'ThreeChairs: draft a 3-chair cross-asset prop desk',
     description:
-      'Draft three verified specialists — crypto, equities, commodities & FX — from live Centaur data.',
+      'ThreeChairs drafts one verified specialist per chair from live Centaur track records, then lets you swap a seat and challenge the result.',
   }
   try {
     const ids = await houseDeskIds()
-    if (ids.every((id) => id > 0))
-      card = { ...card, image: base + '/api/og?d=' + ids.join('--') }
+    if (ids.every((id) => id > 0)) card = { ...card, image: base + '/api/og?d=' + ids.join('--') }
   } catch {
     /* keep the text-only card if the desk cannot be drafted */
   }
@@ -34,26 +33,36 @@ export async function generateMetadata(): Promise<import('next').Metadata> {
       url: base + '/',
       images,
     },
-    twitter: { card: 'summary_large_image', title: card.title, description: card.description, images: images.map((row) => row.url) },
+    twitter: {
+      card: 'summary_large_image',
+      title: card.title,
+      description: card.description,
+      images: images.map((row) => row.url),
+    },
   }
 }
 
 async function shareOrigin() {
-  const list = await headers()
-  const host = list.get('x-forwarded-host') ?? list.get('host') ?? 'localhost:3000'
-  const proto = list.get('x-forwarded-proto') ?? (host.startsWith('localhost') ? 'http' : 'https')
-  return proto + '://' + host
+  return siteOrigin()
 }
 
 export default async function Page() {
   await connection()
+
+  // Read first, render after: no JSX is built inside the try block, so a failed read cannot leave
+  // half a tree behind and the error screen stays a plain return.
+  let desk: DeskView | null = null
+  let shareUrl = ''
+  let failure: string | null = null
   try {
     const ids = await houseDeskIds()
-    const desk = await buildDesk(ids)
-    const origin = await shareOrigin()
-    return <DeskScreen desk={desk} shareUrl={origin + '/d/' + desk.ids.join('--')} />
+    desk = await buildDesk(ids)
+    shareUrl = (await shareOrigin()) + '/d/' + desk.ids.join('--')
   } catch (error) {
     console.error('[desk]', error)
-    return <ErrorScreen message={error instanceof Error ? error.message : 'Unknown error'} />
+    failure = error instanceof Error ? error.message : 'Unknown error'
   }
+
+  if (!desk) return <ErrorScreen message={failure ?? 'Unknown error'} />
+  return <DeskScreen desk={desk} shareUrl={shareUrl} />
 }

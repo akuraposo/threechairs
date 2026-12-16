@@ -1,6 +1,8 @@
 // Server-side Centaur API v2 client for ThreeChairs.
 // The key never leaves the server: lib/server/config.ts reads it, then passes it in here.
 
+import { KEEP_LAST_GOOD_MS } from './cache'
+
 export const BASE_URL = 'https://api.centaur.io/v2'
 
 export type AssetClass = 'crypto' | 'stocks' | 'indices' | 'commodities' | 'fx'
@@ -139,29 +141,51 @@ export class CentaurApiError extends Error {
 
 type CacheEntry = { at: number; value: unknown; ttl: number }
 const cache = new Map<string, CacheEntry>()
+// In-flight reads live in their own map: overwriting a resolved entry with a promise meant a
+// rejected load could poison the key for every caller in the next few seconds.
+const inflight = new Map<string, Promise<unknown>>()
 
 /** Small in-process cache so one page render costs a handful of upstream calls. */
 export function cached<T>(key: string, ttlMs: number, load: () => Promise<T>): Promise<T> {
   const hit = cache.get(key)
   if (hit && Date.now() - hit.at < hit.ttl) return Promise.resolve(hit.value as T)
-  const pending = load().then(
-    (value) => {
-      cache.set(key, { at: Date.now(), value, ttl: ttlMs })
-      if (cache.size > 400) {
-        for (const [k, v] of cache) if (Date.now() - v.at > v.ttl * 3) cache.delete(k)
-      }
-      return value
-    },
-    (error) => {
-      // Serve the stale copy rather than blanking the page when a read fails mid-flight.
-      if (hit && !(hit.value instanceof Promise)) return hit.value as T
-      cache.delete(key)
-      throw error
-    },
-  )
-  // Concurrent renders share the in-flight promise instead of stampeding the API.
-  cache.set(key, { at: Date.now(), value: pending, ttl: 5_000 })
+  const running = inflight.get(key)
+  if (running) return running as Promise<T>
+  const pending = load()
+    .then(
+      (value) => {
+        cache.set(key, { at: Date.now(), value, ttl: ttlMs })
+        if (cache.size > 400) {
+          for (const [k, v] of cache) if (Date.now() - v.at > v.ttl * 3) cache.delete(k)
+        }
+        return value
+      },
+      (error) => {
+        // Serve the stale copy rather than blanking the page when a read fails mid-flight, and
+        // keep serving it for a minute instead of dropping it on the floor straight away.
+        if (hit) cache.set(key, { at: Date.now(), value: hit.value, ttl: KEEP_LAST_GOOD_MS })
+        throw error
+      },
+    )
+    .finally(() => inflight.delete(key))
+  inflight.set(key, pending)
   return pending
+}
+
+/** Test hook: drop every cached read so a suite starts from a known state. */
+export function resetCache(): void {
+  cache.clear()
+  inflight.clear()
+}
+
+/**
+ * The Centaur server clock, as reported by the last successful read. Every window on the page is
+ * anchored to this instead of the browser's clock, so "30D" means the same thing on both sides of a
+ * head-to-head even when the reader's machine is a few minutes off.
+ */
+let lastServerTime = ''
+export function serverClock(): string {
+  return lastServerTime || new Date().toISOString()
 }
 
 const RETRYABLE = new Set([429, 500, 502, 503, 504])
@@ -190,8 +214,12 @@ export function createCentaurClient({
       url.searchParams.set(name, String(value))
     }
     let response: Response | null = null
-    let body: { success?: boolean; data?: unknown; error?: { code?: string; message?: string } } | null =
-      null
+    let redirect: number | null = null
+    let body: {
+      success?: boolean
+      data?: unknown
+      error?: { code?: string; message?: string }
+    } | null = null
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         response = await fetcher(url, {
@@ -203,17 +231,27 @@ export function createCentaurClient({
           credentials: 'omit',
           signal: AbortSignal.timeout(timeoutMs),
         })
-        if (response.status >= 300 && response.status < 400)
-          throw new Error('Centaur redirected the request (' + response.status + ').')
+        // A redirect is a config problem: retrying it just triples the wait.
+        if (response.status >= 300 && response.status < 400) {
+          redirect = response.status
+          break
+        }
         body = await response.json().catch(() => null)
-        if (response.ok && body?.success === true) return body.data as T
+        if (response.ok && body?.success === true) {
+          const stamp = (body.data as { meta?: { serverTime?: string } } | undefined)?.meta
+            ?.serverTime
+          if (stamp) lastServerTime = stamp
+          return body.data as T
+        }
         if (!RETRYABLE.has(response.status)) break
       } catch (error) {
         // Network-level failures (DNS, TLS handshake, reset) are worth one more try.
         if (attempt === 2) throw error
       }
-      await sleep(250 * (attempt + 1) ** 2)
+      // Only sleep when another attempt will actually follow.
+      if (attempt < 2) await sleep(250 * (attempt + 1) ** 2)
     }
+    if (redirect !== null) throw new Error('Centaur redirected the request (' + redirect + ').')
     if (!response) throw new Error('Centaur request failed before a response was received.')
     if (!response.ok || body?.success !== true)
       throw new CentaurApiError(
@@ -259,7 +297,8 @@ export function createCentaurClient({
         : Promise.resolve(empty<Asset>()),
     rankings: (params: {
       assetIds?: number[]
-      metric?: 'win_rate' | 'average_return' | 'median_return' | 'sharpe_ratio' | 'position_count'
+      /** Live enum from /v2/openapi.json — `average_return` is not one of them. */
+      metric?: 'win_rate' | 'avg_return' | 'median_return' | 'sharpe_ratio' | 'position_count'
       window?: PerformanceWindow
       minPositions?: number
       limit?: number
@@ -271,11 +310,16 @@ export function createCentaurClient({
         minPositions: params.minPositions,
         limit: params.limit ?? 25,
       }),
-    /** /traders/stats wraps the rows: { filtersApplied, results, meta }. Unwrap to a plain list. */
-    traderStats: async (ids: number[]): Promise<TraderStats[]> => {
+    /**
+     * /traders/stats wraps the rows: { filtersApplied, results, meta }. Unwrap to a plain list.
+     * Pass `assetIds` to get numbers measured **inside those asset classes** — that is what makes a
+     * seat card honest: the position count and the win rate then come from the same sample.
+     */
+    traderStats: async (ids: number[], assetIds?: number[]): Promise<TraderStats[]> => {
       if (!ids.length) return []
       const page = await get<{ results: TraderStats[] }>('/traders/stats', {
         traderIds: ids.join(','),
+        assetIds: assetIds?.length ? assetIds.slice(0, 200).join(',') : undefined,
       })
       return page.results ?? []
     },
